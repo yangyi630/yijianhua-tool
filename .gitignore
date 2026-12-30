@@ -1,0 +1,27 @@
+# 虚拟环境
+.venv/
+.venv2/
+venv/
+env/
+
+# 运行日志（可能含本机路径与操作痕迹）
+*.log
+
+# 个人内容：实习日报与生活日记正文，永不入库
+实习日报/
+生活日记/
+
+# 本地工作数据
+.workbuddy/
+
+# Python 缓存
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# 编辑器 / 系统文件
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
