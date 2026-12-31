@@ -393,7 +393,9 @@ class App:
         )
 
         box = tk.Frame(win, bg="#FFFFFF", highlightbackground="#D8DEE8", highlightthickness=1)
-        box.pack(fill="both", expand=True, padx=22)
+        # 注意：box 不能在这里先 pack——Text 默认请求 80x24 字符会吃满剩余空间，
+        # 把后 pack 的底部状态栏挤出窗口，「已保存」提示就看不见了。
+        # 正确顺序：先 pack 状态栏（side=bottom），再让 box 占满上方剩余区域。
         text = tk.Text(
             box, font=("微软雅黑", 11), fg="#1F293D", bg="#FFFFFF",
             wrap="word", bd=0, padx=12, pady=10, insertbackground="#2563EB",
@@ -411,7 +413,8 @@ class App:
         text.mark_set("insert", "end")
 
         foot = tk.Frame(win, bg="#F7F8FA")
-        foot.pack(fill="x", padx=22, pady=(10, 16))
+        foot.pack(side="bottom", fill="x", padx=22, pady=(10, 16))
+        box.pack(side="top", fill="both", expand=True, padx=22)
         status = tk.Label(
             foot,
             text="就绪 · 再按热键会直接关闭",
