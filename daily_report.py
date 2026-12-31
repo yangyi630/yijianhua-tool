@@ -14,6 +14,7 @@ import json
 import logging
 import os
 import queue
+import re
 import socket
 import sys
 import tempfile
@@ -36,6 +37,8 @@ DEFAULT_CONFIG = {
     "diary_hotkey": "ctrl+x",
     "report_dir": "实习日报",
     "diary_dir": "生活日记",
+    "backup_dir": "备份",
+    "backup_keep_days": 7,
     "start_date": "2026-12-18",
     "section_key": "一、主要工作及完成情况",
 }
@@ -135,6 +138,14 @@ DIARY_DIR = os.path.join(BASE_DIR, CFG["diary_dir"])
 START_DATE = date.fromisoformat(CFG["start_date"])
 SECTION_KEY = CFG["section_key"]
 
+# 防误删备份：独立备份目录 + 保留天数 + 大变动阈值（字数变化超过该值视为可能的误编辑/误删除）
+BACKUP_DIR = os.path.join(BASE_DIR, CFG.get("backup_dir", "备份"))
+BACKUP_KEEP_DAYS = int(CFG.get("backup_keep_days", 7))
+BACKUP_THRESHOLD = 5
+BACKUP_NAME_RE = re.compile(r"^备用文档(\d+)_")
+BAD_FILENAME_CHARS = re.compile(r'[\\/:*?"<>|\r\n\t]+')
+_last_cleanup_date = None
+
 
 def cn_number(n):
     """1 -> 一, 12 -> 十二，实习周期足够用。"""
@@ -211,6 +222,7 @@ def write_notes(text, now=None, kind="report"):
     template = doc_template(now.date(), kind)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     doc = Document(path) if os.path.exists(path) else Document()
+    old_text = "\n".join(p.text for p in doc.paragraphs)  # 保存前全文，用于计算本次字数变化
     for p in list(doc.paragraphs):
         p._element.getparent().remove(p._element)
 
@@ -221,8 +233,155 @@ def write_notes(text, now=None, kind="report"):
         new_p = doc.add_paragraph()
         style_run(new_p.add_run(line), bold=(line in template))
     doc.save(path)
+    # 正式文档写成功后再维护防误删备份；备份失败只记日志，不影响正式保存
+    backup_on_save(kind, now, old_text, "\n".join(lines))
     log.info("保存%s %d 行 -> %s", "日记" if kind == "diary" else "日报", len(lines), path)
     return path
+
+
+def count_chars(text):
+    """字数：去掉空白（空格、换行、制表符）后的字符数。"""
+    return len(re.sub(r"\s+", "", text or ""))
+
+
+def diff_summary(old, new, limit=10):
+    """提取本次变动的文字摘要（优先新增/替换后的文字，其次被删除的文字），用于备份文件名。"""
+    o = re.sub(r"\s+", "", old or "")
+    n = re.sub(r"\s+", "", new or "")
+    if o == n:
+        return ""
+    p = 0
+    m = min(len(o), len(n))
+    while p < m and o[p] == n[p]:
+        p += 1
+    s = 0
+    while s < min(len(o), len(n)) - p and o[-1 - s] == n[-1 - s]:
+        s += 1
+    inserted = n[p:len(n) - s] if len(n) - s > p else ""
+    deleted = o[p:len(o) - s] if len(o) - s > p else ""
+    frag = BAD_FILENAME_CHARS.sub("", inserted or deleted)
+    return frag[:limit] + ("…" if len(frag) > limit else "")
+
+
+def backup_filename(num, ts, delta, summary):
+    """备用文档命名：备用文档N_时间+变动多少字+变动内容.docx（变动带正负号，如 +3字 / -6字）。"""
+    return "备用文档{}_{}{}字+{}.docx".format(
+        num, ts.strftime("%H时%M分%S秒"), "{:+d}".format(delta), summary or "无"
+    )
+
+
+def _find_active_backup(day_dir):
+    """当天当前活跃备份 = 编号最大的一份（同编号多份时取最新修改的）。返回 (编号, 路径)。"""
+    if not os.path.isdir(day_dir):
+        return None, None
+    best = None
+    for fname in os.listdir(day_dir):
+        if not fname.lower().endswith(".docx") or not BACKUP_NAME_RE.match(fname):
+            continue
+        p = os.path.join(day_dir, fname)
+        try:
+            key = (int(BACKUP_NAME_RE.match(fname).group(1)), os.path.getmtime(p))
+        except OSError:
+            continue
+        if best is None or key > best[0]:
+            best = (key, p)
+    if best is None:
+        return None, None
+    return best[0][0], best[1]
+
+
+def _write_backup(path, text, template):
+    """把一份快照写成与正式文档同样式（微软雅黑、模板行加粗）的 .docx。"""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    lines = text.split("\n")
+    while lines and not lines[-1].strip():
+        lines.pop()
+    doc = Document()
+    for line in lines:
+        new_p = doc.add_paragraph()
+        style_run(new_p.add_run(line), bold=(line in template))
+    doc.save(path)
+
+
+def backup_on_save(kind, now, old_text, new_text):
+    """
+    正式文档保存成功后调用，维护当天的防误删备份（独立「备份」文件夹）。
+
+    规则（变化量 = 本次保存相对上次保存的当天整篇文档字数差，绝对值）：
+      - 当天尚无备份：新建「备用文档1」；
+      - 变化 <= 5 字：视为正常编辑，同步更新当前活跃备份（文件名带最新时间/变动字数/变动内容）；
+      - 变化 > 5 字：视为可能的误编辑或误删除，不覆盖当前备份——将其固定且不再修改，
+        并新建下一个编号的备用文档跟进后续变化；之后再出现 >5 字变化同样固定并 +1 编号。
+    备份写入失败只记日志，不影响正式文档保存。
+    """
+    try:
+        maybe_cleanup_backups(now)
+        day_dir = os.path.join(
+            BACKUP_DIR, "实习日报" if kind == "report" else "生活日记", now.strftime("%Y-%m-%d")
+        )
+        template = doc_template(now.date(), kind)
+        delta = count_chars(new_text) - count_chars(old_text or "")
+        summary = diff_summary(old_text or "", new_text)
+        num, cur_path = _find_active_backup(day_dir)
+
+        if num is not None and abs(delta) > BACKUP_THRESHOLD:
+            # 大变动：固定当前备份（不改内容、不改名），新建下一个编号
+            path = os.path.join(day_dir, backup_filename(num + 1, now, delta, summary))
+            _write_backup(path, new_text, template)
+            log.info("大变动 %+d 字：固定备用文档%d，新建 %s", delta, num, path)
+            return path
+
+        if num is None:
+            num = 1  # 当天尚无备份（首次保存，或当天首次保存就是大变动）
+        path = os.path.join(day_dir, backup_filename(num, now, delta, summary))
+        _write_backup(path, new_text, template)
+        if cur_path and os.path.abspath(cur_path) != os.path.abspath(path):
+            try:
+                os.remove(cur_path)  # 同步更新后删掉旧文件名的备份
+            except OSError:
+                log.warning("旧备份删除失败（可能被 Word 打开）：%s", cur_path)
+        log.info("%s：%s", "更新备份" if cur_path else "新建备份", path)
+        return path
+    except Exception:
+        log.exception("备份失败（不影响正式文档保存）")
+        return None
+
+
+def cleanup_backups(now=None, keep_days=None):
+    """删除备份时间超过 keep_days 天的备用文档并清理空目录，返回删除数量。备份时间取文件修改时间。"""
+    now = now or datetime.now()
+    keep_days = BACKUP_KEEP_DAYS if keep_days is None else keep_days
+    if not os.path.isdir(BACKUP_DIR):
+        return 0
+    cutoff = now.timestamp() - keep_days * 86400
+    removed = 0
+    for root, dirs, files in os.walk(BACKUP_DIR, topdown=False):
+        for fname in files:
+            p = os.path.join(root, fname)
+            try:
+                if os.path.getmtime(p) < cutoff:
+                    os.remove(p)
+                    removed += 1
+            except OSError:
+                log.warning("过期备份删除失败：%s", p)
+        if os.path.abspath(root) != os.path.abspath(BACKUP_DIR):
+            try:
+                if not os.listdir(root):
+                    os.rmdir(root)
+            except OSError:
+                pass
+    if removed:
+        log.info("清理过期备份 %d 份", removed)
+    return removed
+
+
+def maybe_cleanup_backups(now=None):
+    """每天检查一次过期备份：程序启动时 + 每次保存发现跨天时各触发一次。"""
+    global _last_cleanup_date
+    now = now or datetime.now()
+    if _last_cleanup_date != now.date():
+        cleanup_backups(now)
+        _last_cleanup_date = now.date()
 
 
 def open_today(kind="report"):
@@ -546,10 +705,12 @@ class App:
 
 
 def selftest():
-    global REPORT_DIR, DIARY_DIR
+    global REPORT_DIR, DIARY_DIR, BACKUP_DIR, _last_cleanup_date
     with tempfile.TemporaryDirectory(prefix="daily_report_test_") as tmp:
         REPORT_DIR = tmp
         DIARY_DIR = os.path.join(tmp, "diary")
+        BACKUP_DIR = os.path.join(tmp, "backup")
+        _last_cleanup_date = None
         os.makedirs(DIARY_DIR)
 
         assert week_index(date(2026, 12, 18)) == 1, "12-18 应为第1周"
@@ -611,6 +772,93 @@ def selftest():
         assert read_notes(d3) == "\n".join(TEMPLATE), "写日记不应影响日报"
         assert read_notes(d1) == edited, "写日记不应影响已有日报"
 
+        # ---------- 防误删备份 ----------
+        def doc_text(p):
+            return "\n".join(x.text for x in Document(p).paragraphs)
+
+        def day_backups(sub, day):
+            d = os.path.join(BACKUP_DIR, sub, day)
+            return sorted(os.listdir(d)) if os.path.isdir(d) else []
+
+        bd = datetime(2026, 12, 25, 9, 0)
+        base = "\n".join(TEMPLATE) + "\n第一行内容甲乙丙丁"
+        # 1) 当天尚无备份 + 首次保存（大变动）：新建 备用文档1，命名含 时间+变动字数+变动内容
+        write_notes(base, bd)
+        b1 = day_backups("实习日报", "2026-12-25")
+        assert len(b1) == 1 and b1[0].startswith("备用文档1_"), b1
+        assert re.search(r"_\d{2}时\d{2}分\d{2}秒\+\d+字\+", b1[0]), b1[0]
+        assert doc_text(os.path.join(BACKUP_DIR, "实习日报", "2026-12-25", b1[0])) == base
+
+        # 2) 变化 <=5 字（+1 字）：同步更新同一个 备用文档1，不产生新编号
+        t2 = base + "改"
+        write_notes(t2, bd)
+        b2 = day_backups("实习日报", "2026-12-25")
+        assert len(b2) == 1 and b2[0].startswith("备用文档1_"), b2
+        assert "+1字" in b2[0], b2[0]
+        assert doc_text(os.path.join(BACKUP_DIR, "实习日报", "2026-12-25", b2[0])) == t2
+
+        # 3) 变化 >5 字（删 6 字）：固定 备用文档1（内容不变），新建 备用文档2
+        t3 = t2.replace("第一行内容甲乙丙丁", "第一行")
+        write_notes(t3, bd)
+        b3 = day_backups("实习日报", "2026-12-25")
+        assert len(b3) == 2, b3
+        f1 = [f for f in b3 if f.startswith("备用文档1_")][0]
+        f2 = [f for f in b3 if f.startswith("备用文档2_")][0]
+        assert "-6字" in f2 and "内容甲乙丙丁" in f2, f2
+        assert doc_text(os.path.join(BACKUP_DIR, "实习日报", "2026-12-25", f1)) == t2, "备用文档1 应被固定"
+        assert doc_text(os.path.join(BACKUP_DIR, "实习日报", "2026-12-25", f2)) == t3
+
+        # 4) 再小改 1 字：更新 备用文档2，备用文档1 仍固定不动
+        t4 = t3 + "！"
+        write_notes(t4, bd)
+        b4 = day_backups("实习日报", "2026-12-25")
+        assert len(b4) == 2, b4
+        f1 = [f for f in b4 if f.startswith("备用文档1_")][0]
+        f2 = [f for f in b4 if f.startswith("备用文档2_")][0]
+        assert "+1字" in f2, f2
+        assert doc_text(os.path.join(BACKUP_DIR, "实习日报", "2026-12-25", f1)) == t2
+        assert doc_text(os.path.join(BACKUP_DIR, "实习日报", "2026-12-25", f2)) == t4
+
+        # 5) 再 >5 字（+7 字）：固定 备用文档2，新建 备用文档3
+        t5 = t4 + "abcdefg"
+        write_notes(t5, bd)
+        b5 = day_backups("实习日报", "2026-12-25")
+        assert len(b5) == 3, b5
+        f2 = [f for f in b5 if f.startswith("备用文档2_")][0]
+        f3 = [f for f in b5 if f.startswith("备用文档3_")][0]
+        assert "+7字" in f3, f3
+        assert doc_text(os.path.join(BACKUP_DIR, "实习日报", "2026-12-25", f2)) == t4, "备用文档2 应被固定"
+        assert doc_text(os.path.join(BACKUP_DIR, "实习日报", "2026-12-25", f3)) == t5
+
+        # 6) 另一天独立编号；生活日记也走同一套备份
+        write_notes("新的一天", datetime(2026, 12, 26, 10, 0))
+        b_other = day_backups("实习日报", "2026-12-26")
+        assert len(b_other) == 1 and b_other[0].startswith("备用文档1_"), b_other
+        write_notes("十二月二十五日\n今天写日记", datetime(2026, 12, 25, 21, 0), "diary")
+        b_diary = day_backups("生活日记", "2026-12-25")
+        assert len(b_diary) == 1 and b_diary[0].startswith("备用文档1_"), b_diary
+
+        # 7) 保留一周：超过 7 天的备份删除，未超过的保留，空目录一并清理
+        old_day = os.path.join(BACKUP_DIR, "实习日报", "2026-12-10")
+        fresh_day = os.path.join(BACKUP_DIR, "实习日报", "2026-12-29")
+        os.makedirs(old_day)
+        os.makedirs(fresh_day)
+        old_file = os.path.join(old_day, "备用文档1_08时00分00秒+9字+旧内容.docx")
+        fresh_file = os.path.join(fresh_day, "备用文档1_08时00分00秒+9字+新内容.docx")
+        for p in (old_file, fresh_file):
+            with open(p, "wb") as f:
+                f.write(b"x")
+        now_c = datetime(2026, 12, 31, 8, 0)
+        stale = (now_c - timedelta(days=8)).timestamp()
+        os.utime(old_file, (stale, stale))
+        recent = (now_c - timedelta(days=2)).timestamp()
+        os.utime(fresh_file, (recent, recent))
+        removed = cleanup_backups(now_c)
+        assert removed == 1, removed
+        assert not os.path.exists(old_file), "超过一周的备份应被删除"
+        assert not os.path.exists(old_day), "清理后空目录应一并删除"
+        assert os.path.exists(fresh_file), "一周内的备份必须保留"
+
     # 热键 watcher 解析 + 真实按键触发（验证 add_hotkey 不触发时 hook 方案可用）
     for key_str, mod, main in (("ctrl+q", "ctrl", "q"), ("ctrl+x", "ctrl", "x")):
         w = HotkeyWatcher(key_str, lambda: None, cooldown=0)
@@ -624,7 +872,8 @@ def selftest():
         w2.on_event(type("E", (), {"name": main, "event_type": "down"})())
         assert len(fired) == 2, "再次按下应再次触发（冷却为0时）"
 
-    print("SELFTEST PASS: 周次 / 文件名 / 单文件幂等 / 首次预置模板 / 整篇读回 / 可修改 / 生活日记 / hook热键触发 全部通过")
+    print("SELFTEST PASS: 周次 / 文件名 / 单文件幂等 / 首次预置模板 / 整篇读回 / 可修改 / 生活日记 / "
+          "防误删备份(编号固定/命名/一周清理) / hook热键触发 全部通过")
 
 
 def main():
@@ -632,6 +881,8 @@ def main():
     if "--selftest" in sys.argv:
         selftest()
         return
+
+    maybe_cleanup_backups()  # 每天检查一次：删除超过一周的旧备份
 
     lock = single_instance()
     if lock is None:

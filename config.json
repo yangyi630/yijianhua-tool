@@ -3,6 +3,8 @@
   "diary_hotkey": "ctrl+x",
   "report_dir": "实习日报",
   "diary_dir": "生活日记",
+  "backup_dir": "备份",
+  "backup_keep_days": 7,
   "start_date": "2026-12-18",
   "section_key": "一、主要工作及完成情况"
 }
