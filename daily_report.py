@@ -145,7 +145,7 @@ SECTION_KEY = CFG["section_key"]
 #   报错文档 —— 单次字数变化超过阈值（疑似误编辑/误删除）时，存下变动前全文备查。
 BACKUP_DIR = os.path.join(BASE_DIR, CFG.get("backup_dir", "备份"))
 BACKUP_KEEP_DAYS = int(CFG.get("backup_keep_days", 7))
-BACKUP_THRESHOLD = 5
+BACKUP_THRESHOLD = 20
 BACKUP_LAG_MINUTES = int(CFG.get("offline_backup_lag_minutes", 10))
 ONLINE_NAME = "在线文档"
 OFFLINE_NAME = "离线文档"
@@ -291,7 +291,7 @@ def backup_on_save(kind, now, old_text, new_text):
          满 BACKUP_LAG_MINUTES 分钟（默认 10）才跟进一次；平时内容刻意落后于在线文档，
          用于留存较稳定的历史版本。
       3) 报错文档{±变动字数}字_{HH时MM分}.docx —— 记录异常场景：当本次保存相对上次
-         字数变化绝对值超过 5 字（疑似误编辑 / 误删除）时，把「变动前全文」另存一份；
+         字数变化绝对值超过 20 字（疑似误编辑 / 误删除）时，把「变动前全文」另存一份；
          文件生成后永不改写（同分钟重名追加 _2/_3），用于找回误删前的内容。
     备份写入失败只记日志，不影响正式文档保存。
     """
@@ -317,7 +317,7 @@ def backup_on_save(kind, now, old_text, new_text):
             _write_backup(offline_path, new_text, template, mtime=now_ts)
             log.info("离线文档跟进（滞后归档）-> %s", offline_path)
 
-        # 异常变动场景：保存前文档已有内容，且本次变动超过 5 字，另存报错文档
+        # 异常变动场景：保存前文档已有内容，且本次变动超过 20 字，另存报错文档
         if (old_text or "").strip() and abs(delta) > BACKUP_THRESHOLD:
             err_path = _unique_path(os.path.join(day_dir, error_backup_filename(delta, now)))
             _write_backup(err_path, old_text, template, mtime=now_ts)
@@ -793,34 +793,44 @@ def selftest():
         assert doc_text(online) == t3
         assert doc_text(offline) == t3, "满滞后间隔后离线文档应更新"
 
-        # 4) 大变动（删 6 字，疑似误删）：在线立即更新；离线未满间隔仍为 t3；
-        #    生成报错文档，命名=报错文档+变动字数+精确到分钟的时间，内容为变动前全文
+        # 4) 删 6 字（放宽到 20 字后不再算报错）：在线立即更新；离线未满间隔仍为 t3；不生成报错文档
         t4 = t3.replace("第一行内容甲乙丙丁", "第一行")
         assert count_chars(t3) - count_chars(t4) == 6
         write_notes(t4, datetime(2026, 12, 25, 9, 20))
-        errs = err_files("实习日报", day)
-        assert errs == ["报错文档-6字_09时20分.docx"], errs
-        assert doc_text(os.path.join(day_dir("实习日报", day), errs[0])) == t3, "报错文档应保存变动前全文"
+        assert err_files("实习日报", day) == [], "6 字变动在放宽后的阈值内，不应报错"
         assert doc_text(online) == t4
         assert doc_text(offline) == t3, "离线文档保持自身滞后节奏"
 
-        # 5) 同一分钟内再次异常且变动字数相同：报错文档追加 _2，不覆盖已有报错记录
-        t5 = t4 + "又添加上七个字"        # +7 字
-        assert count_chars(t5) - count_chars(t4) == 7
-        write_notes(t5, datetime(2026, 12, 25, 9, 21))
-        t6 = t5 + "再来加上七个字"        # 再 +7 字，同一分钟同名
-        assert count_chars(t6) - count_chars(t5) == 7
-        write_notes(t6, datetime(2026, 12, 25, 9, 21))
-        errs2 = [f for f in err_files("实习日报", day) if "09时21分" in f]
-        assert errs2 == ["报错文档+7字_09时21分.docx", "报错文档+7字_09时21分_2.docx"], errs2
-        assert "报错文档-6字_09时20分.docx" in err_files("实习日报", day), "此前报错文档应保留"
-        assert doc_text(os.path.join(day_dir("实习日报", day), errs2[0])) == t4
-        assert doc_text(os.path.join(day_dir("实习日报", day), errs2[1])) == t5
+        # 5) 恰好 +20 字（边界，不超过 20 不报错）；此时距离线更新满 10 分钟，离线跟进为 t5
+        t5 = t4 + "丙" * 20
+        assert count_chars(t5) - count_chars(t4) == 20
+        write_notes(t5, datetime(2026, 12, 25, 9, 31))
+        assert err_files("实习日报", day) == [], "20 字整不应生成报错文档"
+        assert doc_text(online) == t5
+        assert doc_text(offline) == t5, "满滞后间隔后离线文档应更新"
 
-        # 6) 后续保存不改动已生成的报错文档；跨天独立；生活日记走同一套三类备份
-        before = doc_text(os.path.join(day_dir("实习日报", day), errs2[0]))
-        write_notes(t6 + "小", datetime(2026, 12, 25, 9, 22))
-        assert doc_text(os.path.join(day_dir("实习日报", day), errs2[0])) == before, "报错文档生成后不得改写"
+        # 6) 超过 20 字（+21 字）生成报错文档：命名=报错文档+变动字数+精确到分钟的时分，内容为变动前全文
+        t6 = t5 + "甲" * 21
+        assert count_chars(t6) - count_chars(t5) == 21
+        write_notes(t6, datetime(2026, 12, 25, 9, 33))
+        errs = err_files("实习日报", day)
+        assert errs == ["报错文档+21字_09时33分.docx"], errs
+        assert doc_text(os.path.join(day_dir("实习日报", day), errs[0])) == t5, "报错文档应保存变动前全文"
+        assert doc_text(online) == t6
+
+        # 7) 同一分钟内再次超过 20 字且变动字数相同：追加 _2，不覆盖已有报错记录
+        t7 = t6 + "乙" * 21
+        assert count_chars(t7) - count_chars(t6) == 21
+        write_notes(t7, datetime(2026, 12, 25, 9, 33))
+        errs = err_files("实习日报", day)
+        assert errs == ["报错文档+21字_09时33分.docx", "报错文档+21字_09时33分_2.docx"], errs
+        assert doc_text(os.path.join(day_dir("实习日报", day), errs[0])) == t5
+        assert doc_text(os.path.join(day_dir("实习日报", day), errs[1])) == t6
+
+        # 8) 后续保存不改动已生成的报错文档；跨天独立；生活日记走同一套三类备份
+        before = doc_text(os.path.join(day_dir("实习日报", day), errs[0]))
+        write_notes(t7 + "小", datetime(2026, 12, 25, 9, 34))
+        assert doc_text(os.path.join(day_dir("实习日报", day), errs[0])) == before, "报错文档生成后不得改写"
 
         write_notes("新的一天", datetime(2026, 12, 26, 10, 0))
         assert day_files("实习日报", "2026-12-26") == ["在线文档.docx", "离线文档.docx"], \
@@ -831,7 +841,7 @@ def selftest():
         assert day_files("生活日记", day) == ["在线文档.docx", "离线文档.docx"], day_files("生活日记", day)
         assert doc_text(os.path.join(day_dir("生活日记", day), "在线文档.docx")) == "十二月二十五日\n今天写日记"
 
-        # 7) 保留一周：超过 7 天的备份删除，未超过的保留，空目录一并清理
+        # 9) 保留一周：超过 7 天的备份删除，未超过的保留，空目录一并清理
         old_day = os.path.join(BACKUP_DIR, "实习日报", "2026-12-10")
         fresh_day = os.path.join(BACKUP_DIR, "实习日报", "2026-12-29")
         os.makedirs(old_day)
